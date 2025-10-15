@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { FeatureCard } from "@/components/FeatureCard";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import { useNavigate } from "react-router-dom";
 import { 
   Brain, 
   Zap, 
@@ -12,7 +13,9 @@ import {
   MessageSquare,
   BarChart3,
   Video,
-  Linkedin
+  Linkedin,
+  LogIn,
+  UserPlus
 } from "lucide-react";
 
 // Import images
@@ -24,9 +27,18 @@ import interviewSimulationImage from "@/assets/interview-simulation.jpg";
 import linkedinAgentImage from "@/assets/linkedin-agent.jpg";
 
 const Index = () => {
+  const navigate = useNavigate();
+  
   const handleCtaClick = (feature: string) => {
     console.log(`CTA clicked for: ${feature}`);
-    // Add actual functionality here
+    
+    // Navigate to specific pages based on feature
+    if (feature === "CV Building & Optimization") {
+      navigate("/cv-upload");
+    } else {
+      // Add other feature navigation logic here
+      console.log(`Feature "${feature}" clicked - add navigation logic`);
+    }
   };
 
   const features = [
@@ -137,6 +149,31 @@ Output: Job Title + Match Score + Missing Skills + Recommendation.`,
       {/* Hero Section */}
       <section className="relative py-20 px-4 overflow-hidden gradient-hero">
         <div className="absolute inset-0 bg-gradient-to-br from-primary/20 to-accent/20 opacity-50" />
+        
+        {/* Authentication Buttons */}
+        <div className="absolute top-6 right-6 z-10">
+          <div className="flex gap-3">
+            <Button 
+              variant="outline" 
+              size="sm"
+              onClick={() => navigate("/login")}
+              className="bg-background/80 backdrop-blur-sm border-border/50 hover:bg-background/90"
+            >
+              <LogIn className="w-4 h-4 mr-2" />
+              Login
+            </Button>
+            <Button 
+              variant="default" 
+              size="sm"
+              onClick={() => navigate("/signup")}
+              className="bg-primary hover:bg-primary/90"
+            >
+              <UserPlus className="w-4 h-4 mr-2" />
+              Sign Up
+            </Button>
+          </div>
+        </div>
+        
         <div className="container mx-auto max-w-6xl relative">
           <div className="grid lg:grid-cols-2 gap-12 items-center">
             <div className="space-y-8 animate-fade-in-up">

@@ -19,6 +19,8 @@ import {
   Share2
 } from "lucide-react";
 import { CVAnalysisResult } from "@/services/cvAnalysisService";
+import { findLiveJobMatches, LiveJobMatch } from "@/services/jobMatchService";
+import { useState } from "react";
 
 interface CVAnalysisResultsProps {
   result: CVAnalysisResult;
@@ -33,6 +35,8 @@ export const CVAnalysisResults = ({
   onDownloadReport, 
   onShareReport 
 }: CVAnalysisResultsProps) => {
+  const [liveMatches, setLiveMatches] = useState<LiveJobMatch[] | null>(null);
+  const [loadingMatches, setLoadingMatches] = useState(false);
   const getScoreColor = (score: number) => {
     if (score >= 80) return "text-green-600";
     if (score >= 60) return "text-yellow-600";
@@ -298,8 +302,94 @@ export const CVAnalysisResults = ({
                   </div>
                   <p className="text-sm text-muted-foreground">{match.reason}</p>
                   <Progress value={match.matchScore} className="mt-2" />
+                  {(match.linkedinUrl || match.googleJobsUrl) && (
+                    <div className="mt-3 flex flex-wrap gap-3">
+                      {match.linkedinUrl && (
+                        <a
+                          href={match.linkedinUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-primary hover:underline text-sm"
+                        >
+                          View on LinkedIn
+                        </a>
+                      )}
+                      {match.googleJobsUrl && (
+                        <a
+                          href={match.googleJobsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-primary hover:underline text-sm"
+                        >
+                          View on Google Jobs
+                        </a>
+                      )}
+                      {(match.linkedinUrl || match.googleJobsUrl) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const url = match.linkedinUrl || match.googleJobsUrl!;
+                            navigator.clipboard?.writeText(url).catch(() => {});
+                          }}
+                          className="text-xs text-muted-foreground hover:underline"
+                          title="Copy link"
+                        >
+                          Copy link
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
+              <div className="pt-2">
+                <Button
+                  disabled={loadingMatches}
+                  onClick={async () => {
+                    try {
+                      setLoadingMatches(true);
+                      setLiveMatches(null);
+                      const profile = {
+                        skills: result.extractedInfo.skills,
+                        jobTitles: result.extractedInfo.jobTitles.length ? result.extractedInfo.jobTitles : ["Engineer"],
+                        location: undefined,
+                      };
+                      const data = await findLiveJobMatches(profile);
+                      setLiveMatches(data);
+                    } finally {
+                      setLoadingMatches(false);
+                    }
+                  }}
+                  className="mt-2"
+                >
+                  {loadingMatches ? "Finding live jobs..." : "Find Job Matches"}
+                </Button>
+              </div>
+              {liveMatches && (
+                <div className="mt-4 space-y-3">
+                  {liveMatches.map(j => (
+                    <div key={j.id} className="p-4 rounded-lg border">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="font-semibold">{j.title}</div>
+                          {j.company && <div className="text-sm text-muted-foreground">{j.company} {j.location ? `• ${j.location}` : ''}</div>}
+                        </div>
+                        <Badge variant={getScoreBadgeVariant(j.matchScore)}>{j.matchScore}%</Badge>
+                      </div>
+                      {j.descriptionSnippet && (
+                        <p className="text-sm text-muted-foreground mt-2">{j.descriptionSnippet}</p>
+                      )}
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {j.applyUrl && (
+                          <a href={j.applyUrl} target="_blank" rel="noreferrer" className="text-primary hover:underline text-sm">Apply / View</a>
+                        )}
+                        {j.missingSkills.length > 0 && (
+                          <span className="text-xs text-muted-foreground">Missing: {j.missingSkills.slice(0,5).join(', ')}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -319,4 +409,5 @@ export const CVAnalysisResults = ({
     </div>
   );
 };
+
 

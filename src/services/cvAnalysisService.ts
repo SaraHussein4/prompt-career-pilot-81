@@ -24,6 +24,8 @@ export interface CVAnalysisResult {
     role: string;
     matchScore: number;
     reason: string;
+    linkedinUrl?: string;
+    googleJobsUrl?: string;
   }[];
 }
 
@@ -37,20 +39,29 @@ export interface UploadedFile {
 class CVAnalysisService {
   private readonly HUGGINGFACE_API_URL = 'https://api-inference.huggingface.co/models';
   private readonly API_KEY = import.meta.env.VITE_HUGGINGFACE_API_KEY || '';
+  private readonly HF_ROUTER_TOKEN = import.meta.env.VITE_HF_ROUTER_TOKEN || '';
+  private readonly HF_ROUTER_PROVIDER = import.meta.env.VITE_HF_ROUTER_PROVIDER || 'together';
+  private readonly HF_ROUTER_MODEL = import.meta.env.VITE_HF_ROUTER_MODEL || 'mistralai/Mixtral-8x7B-Instruct-v0.1';
+
+  private buildHuggingFaceRouterUrl(): string {
+    return `https://router.huggingface.co/${this.HF_ROUTER_PROVIDER}/v1/chat/completions`;
+  }
 
   // Extract text from different file types
   async extractTextFromFile(file: File): Promise<string> {
     try {
-      if (file.type === 'text/plain') {
+      const nameLower = (file.name || '').toLowerCase();
+      const type = file.type || '';
+      if (type === 'text/plain' || nameLower.endsWith('.txt')) {
         return await this.extractTextFromTXT(file);
-      } else if (file.type === 'application/pdf') {
+      } else if (type === 'application/pdf' || nameLower.endsWith('.pdf')) {
         try {
           return await this.extractTextFromPDF(file);
         } catch (pdfError) {
           console.warn('PDF parsing failed, using fallback method:', pdfError);
           return await this.extractTextFromPDFFallback(file);
         }
-      } else if (file.type.includes('word') || file.name.endsWith('.docx') || file.name.endsWith('.doc')) {
+      } else if (type.includes('word') || nameLower.endsWith('.docx') || nameLower.endsWith('.doc')) {
         try {
           return await this.extractTextFromWord(file);
         } catch (wordError) {
@@ -87,26 +98,53 @@ class CVAnalysisService {
       
       // Import pdfjs-dist dynamically
       const pdfjsLib = await import('pdfjs-dist');
-      
-      // Set up worker
-      pdfjsLib.GlobalWorkerOptions.workerSrc = `//cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
+      // Use local worker URL resolved by Vite (?url)
+      const workerUrlModule = await import('pdfjs-dist/build/pdf.worker.mjs?url');
+      // @ts-ignore
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrlModule.default;
       
       // Load PDF document
       const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
       
       let fullText = '';
       
-      // Extract text from all pages
+      // Extract text from all pages (with basic paragraph grouping)
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
         const textContent = await page.getTextContent();
-        const pageText = textContent.items
-          .map((item: any) => item.str)
-          .join(' ');
+        const items = textContent.items as any[];
+        const chunks: string[] = [];
+        let currentLineY: number | null = null;
+        let currentLine: string[] = [];
+        for (const item of items) {
+          const str = typeof item.str === 'string' ? item.str : '';
+          const transform = item.transform || item?.ts || [];
+          const y = Array.isArray(transform) ? transform[5] : undefined;
+          if (currentLineY === null) currentLineY = y;
+          const sameLine = y !== undefined && currentLineY !== null && Math.abs((y as number) - (currentLineY as number)) < 2;
+          if (!sameLine) {
+            if (currentLine.length) chunks.push(currentLine.join(' ').replace(/\s{2,}/g, ' ').trim());
+            currentLine = [str];
+            currentLineY = y ?? currentLineY;
+          } else {
+            currentLine.push(str);
+          }
+        }
+        if (currentLine.length) chunks.push(currentLine.join(' ').replace(/\s{2,}/g, ' ').trim());
+        const pageText = chunks.filter(Boolean).join('\n');
         fullText += pageText + '\n';
       }
       
-      return fullText.trim();
+      const trimmed = fullText.trim();
+      if (trimmed.length > 20) {
+        return trimmed;
+      }
+      // If no text extracted (likely scanned PDF), try OCR fallback
+      try {
+        const ocrText = await this.extractPdfWithOcr(arrayBuffer);
+        if (ocrText && ocrText.trim().length > 10) return ocrText.trim();
+      } catch (_) {}
+      return trimmed; // return whatever we got
     } catch (error) {
       console.error('Error parsing PDF:', error);
       throw new Error('Failed to parse PDF file. Please ensure it is a valid PDF.');
@@ -128,6 +166,38 @@ class CVAnalysisService {
     } catch (error) {
       console.error('Error parsing Word document:', error);
       throw new Error('Failed to parse Word document. Please ensure it is a valid DOC/DOCX file.');
+    }
+  }
+
+  // OCR fallback for scanned PDFs using tesseract.js (first page only for performance)
+  private async extractPdfWithOcr(arrayBuffer: ArrayBuffer): Promise<string> {
+    try {
+      const { createWorker } = await import('tesseract.js');
+      const pdfjsLib = await import('pdfjs-dist');
+      // @ts-ignore
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const maxPages = Math.min(pdf.numPages, 3); // limit OCR to first 3 pages for performance
+      const worker = await createWorker(['eng', 'ara']);
+      let text = '';
+      for (let i = 1; i <= maxPages; i++) {
+        const page = await pdf.getPage(i);
+        const viewport = page.getViewport({ scale: 2 });
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        if (!context) continue;
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        // @ts-ignore
+        await page.render({ canvasContext: context, viewport }).promise;
+        const dataUrl = canvas.toDataURL('image/png');
+        const { data } = await worker.recognize(dataUrl);
+        if (data?.text) text += data.text + '\n';
+      }
+      await worker.terminate();
+      return text;
+    } catch (e) {
+      console.warn('OCR fallback failed:', e);
+      return '';
     }
   }
 
@@ -366,13 +436,41 @@ This ensures we can provide you with the most accurate CV analysis.`;
       const summary = await this.summarizeCV(text);
       
       // Process entities into structured data
-      const extractedInfo = this.processEntities(entities, text);
+      let extractedInfo = this.processEntities(entities, text);
+
+      // Try LLM structured extraction and merge if available
+      if (this.HF_ROUTER_TOKEN) {
+        try {
+          const llmInfo = await this.callHuggingFaceRouterExtract(text);
+          extractedInfo = this.mergeExtractedInfo(extractedInfo, llmInfo);
+        } catch (e) {
+          console.warn('HF Router structured extraction failed, keep baseline entities. Error:', e);
+        }
+      }
       
-      // Generate analysis
-      const analysis = this.generateAnalysis(extractedInfo, text);
+      // Generate analysis (baseline)
+      let analysis = this.generateAnalysis(extractedInfo, text);
+
+      // Optionally enhance with LLM ATS analysis via HF Router if token exists
+      if (this.HF_ROUTER_TOKEN) {
+        try {
+          const atsInsights = await this.callHuggingFaceRouterATS(text, extractedInfo);
+          analysis = this.mergeAtsInsights(analysis, atsInsights);
+        } catch (err) {
+          console.warn('HF Router ATS enhancement failed, using baseline analysis. Error:', err);
+        }
+      }
       
       // Generate job matches
       const jobMatches = this.generateJobMatches(extractedInfo);
+      // Attach LinkedIn URLs using inferred location
+      const inferredLocation = this.inferLocationFromText(text) || 'Saudi Arabia';
+      jobMatches.forEach(j => {
+        const keywords = encodeURIComponent(j.role);
+        const location = encodeURIComponent(inferredLocation);
+        j.linkedinUrl = `https://www.linkedin.com/jobs/search/?keywords=${keywords}&location=${location}`;
+        j.googleJobsUrl = `https://www.google.com/search?q=${encodeURIComponent(j.role + ' jobs in ' + inferredLocation)}`;
+      });
       
       return {
         extractedInfo,
@@ -384,6 +482,188 @@ This ensures we can provide you with the most accurate CV analysis.`;
       console.error('Error analyzing CV:', error);
       throw new Error('Failed to analyze CV. Please try again.');
     }
+  }
+
+  private inferLocationFromText(text: string): string | null {
+    const lower = text.toLowerCase();
+    if (lower.includes('riyadh')) return 'Riyadh, Saudi Arabia';
+    if (lower.includes('saudi')) return 'Saudi Arabia';
+    if (lower.includes('cairo')) return 'Cairo, Egypt';
+    if (lower.includes('egypt')) return 'Egypt';
+    if (lower.includes('dubai')) return 'Dubai, United Arab Emirates';
+    if (lower.includes('uae')) return 'United Arab Emirates';
+    if (lower.includes('doha')) return 'Doha, Qatar';
+    if (lower.includes('qatar')) return 'Qatar';
+    return null;
+  }
+
+  // Call HF Router for structured CV field extraction
+  private async callHuggingFaceRouterExtract(text: string): Promise<CVAnalysisResult['extractedInfo']> {
+    const messages = [
+      {
+        role: 'system',
+        content: 'Extract structured resume fields as compact JSON with keys: name (string), email (string), phone (string), skills (array of strings), experience (array of strings), education (array of strings), companies (array of strings), jobTitles (array of strings). Only output JSON.'
+      },
+      { role: 'user', content: text }
+    ];
+
+    const body = JSON.stringify({
+      model: this.HF_ROUTER_MODEL,
+      messages,
+      temperature: 0,
+      max_tokens: 600
+    });
+
+    const res = await fetch(this.buildHuggingFaceRouterUrl(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.HF_ROUTER_TOKEN}`
+      },
+      body
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      throw new Error(`HF Router Extract Error: ${res.status} - ${errorText}`);
+    }
+
+    const data = await res.json();
+    const content: string = data?.choices?.[0]?.message?.content || '';
+    const start = content.indexOf('{');
+    const end = content.lastIndexOf('}');
+    if (start === -1 || end === -1 || end <= start) {
+      throw new Error('No JSON block in LLM extraction response');
+    }
+    const parsed = JSON.parse(content.slice(start, end + 1));
+
+    const normalized: CVAnalysisResult['extractedInfo'] = {
+      name: typeof parsed.name === 'string' ? parsed.name : undefined,
+      email: typeof parsed.email === 'string' ? parsed.email : undefined,
+      phone: typeof parsed.phone === 'string' ? parsed.phone : undefined,
+      skills: Array.isArray(parsed.skills) ? parsed.skills.map((s: any) => String(s)) : [],
+      experience: Array.isArray(parsed.experience) ? parsed.experience.map((s: any) => String(s)) : [],
+      education: Array.isArray(parsed.education) ? parsed.education.map((s: any) => String(s)) : [],
+      companies: Array.isArray(parsed.companies) ? parsed.companies.map((s: any) => String(s)) : [],
+      jobTitles: Array.isArray(parsed.jobTitles) ? parsed.jobTitles.map((s: any) => String(s)) : []
+    };
+    return normalized;
+  }
+
+  // Merge LLM extracted info with baseline extracted info
+  private mergeExtractedInfo(
+    base: CVAnalysisResult['extractedInfo'],
+    llm: CVAnalysisResult['extractedInfo']
+  ): CVAnalysisResult['extractedInfo'] {
+    const merged: CVAnalysisResult['extractedInfo'] = { ...base };
+    if (!merged.name && llm.name) merged.name = llm.name;
+    if (!merged.email && llm.email) merged.email = llm.email;
+    if (!merged.phone && llm.phone) merged.phone = llm.phone;
+    merged.skills = Array.from(new Set([...(base.skills || []), ...(llm.skills || [])].map(s => String(s).toLowerCase())));
+    merged.experience = Array.from(new Set([...(base.experience || []), ...(llm.experience || [])]));
+    merged.education = Array.from(new Set([...(base.education || []), ...(llm.education || [])]));
+    merged.companies = Array.from(new Set([...(base.companies || []), ...(llm.companies || [])]));
+    merged.jobTitles = Array.from(new Set([...(base.jobTitles || []), ...(llm.jobTitles || [])]));
+    return merged;
+  }
+
+  // Call HF Router chat completions for ATS-focused feedback
+  private async callHuggingFaceRouterATS(text: string, info: CVAnalysisResult['extractedInfo']): Promise<{
+    atsScore?: number;
+    strengths?: string[];
+    weaknesses?: string[];
+    suggestions?: string[];
+  }> {
+    const messages = [
+      {
+        role: 'system',
+        content: 'You are an ATS expert. Analyze the resume text and return JSON with fields: atsScore (0-100), strengths (array), weaknesses (array), suggestions (array). Keep responses concise and objective.'
+      },
+      {
+        role: 'user',
+        content: `Resume Text:\n${text}\n\nExtracted Snapshot (optional): ${JSON.stringify({
+          name: info.name,
+          email: info.email,
+          phone: info.phone,
+          skills: info.skills.slice(0, 20),
+          titles: info.jobTitles.slice(0, 10)
+        })}`
+      }
+    ];
+
+    const body = JSON.stringify({
+      model: this.HF_ROUTER_MODEL,
+      messages,
+      temperature: 0.2,
+      max_tokens: 512
+    });
+
+    const res = await fetch(this.buildHuggingFaceRouterUrl(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.HF_ROUTER_TOKEN}`
+      },
+      body
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      throw new Error(`HF Router API Error: ${res.status} - ${errorText}`);
+    }
+
+    const data = await res.json();
+    const content: string = data?.choices?.[0]?.message?.content || '';
+
+    // Try parsing JSON block from the model output
+    let jsonStart = content.indexOf('{');
+    let jsonEnd = content.lastIndexOf('}');
+    if (jsonStart !== -1 && jsonEnd !== -1 && jsonEnd > jsonStart) {
+      try {
+        const parsed = JSON.parse(content.slice(jsonStart, jsonEnd + 1));
+        return parsed;
+      } catch (e) {
+        // fall through to regex extraction
+      }
+    }
+
+    // Fallback regex extraction for simple fields
+    const atsScoreMatch = content.match(/atsScore\D(\d{1,3})/i);
+    const strengths = Array.from(content.matchAll(/-\s*Strengths?:\s*([^\n]+)/gi)).map(m => m[1]?.trim()).filter(Boolean);
+    const weaknesses = Array.from(content.matchAll(/-\s*Weaknesses?:\s*([^\n]+)/gi)).map(m => m[1]?.trim()).filter(Boolean);
+    const suggestions = Array.from(content.matchAll(/-\s*Suggestions?:\s*([^\n]+)/gi)).map(m => m[1]?.trim()).filter(Boolean);
+
+    return {
+      atsScore: atsScoreMatch ? Math.min(100, Math.max(0, parseInt(atsScoreMatch[1], 10))) : undefined,
+      strengths: strengths.length ? strengths : undefined,
+      weaknesses: weaknesses.length ? weaknesses : undefined,
+      suggestions: suggestions.length ? suggestions : undefined
+    };
+  }
+
+  // Merge ATS insights from LLM into baseline analysis
+  private mergeAtsInsights(
+    base: CVAnalysisResult['analysis'],
+    insights: { atsScore?: number; strengths?: string[]; weaknesses?: string[]; suggestions?: string[] }
+  ): CVAnalysisResult['analysis'] {
+    const merged: CVAnalysisResult['analysis'] = { ...base };
+    if (typeof insights.atsScore === 'number') {
+      merged.atsScore = Math.max(0, Math.min(100, Math.round((base.atsScore + insights.atsScore) / 2)));
+    }
+    if (insights.strengths?.length) {
+      merged.strengths = Array.from(new Set([...base.strengths, ...insights.strengths]));
+    }
+    if (insights.weaknesses?.length) {
+      merged.weaknesses = Array.from(new Set([...base.weaknesses, ...insights.weaknesses]));
+    }
+    if (insights.suggestions?.length) {
+      merged.suggestions = Array.from(new Set([...base.suggestions, ...insights.suggestions]));
+    }
+    // Recompute overall score a bit influenced by ATS
+    const strengthBonus = merged.strengths.length * 3;
+    const weaknessPenalty = merged.weaknesses.length * 2;
+    merged.overallScore = Math.max(0, Math.min(100, merged.atsScore + strengthBonus - weaknessPenalty));
+    return merged;
   }
 
   // Process NER entities into structured information
